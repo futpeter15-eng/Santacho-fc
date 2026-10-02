@@ -1,5 +1,5 @@
 """
-SANTACHO FC V8.4 — RELIABLE COMMUNITY
+SANTACHO FC V8.5 — CLUBHOUSE RELIABLE
 ===================================
 
 Esta versión:
@@ -19,6 +19,7 @@ import re
 import asyncio
 import json
 import logging
+import time
 from contextlib import asynccontextmanager
 from typing import Optional
 
@@ -1497,7 +1498,6 @@ async def ensure_clubhouse_panels(guild):
 
 async def apply_v6_layout(guild):
     print("\n[4/6] Aplicando diseño CLUBHOUSE a Santacho FC...")
-    await cleanup_default_channels(guild)
     await organize_categories(guild)
     await group_external_bots(guild)
     await enforce_permissions(guild)
@@ -1511,6 +1511,7 @@ async def apply_v6_layout(guild):
 
 
 _operation_locks = {}
+_public_tryout_requests = {}
 
 
 @asynccontextmanager
@@ -1527,7 +1528,11 @@ async def operation_lock(key):
 
 
 async def report_interaction_error(interaction, error):
-    logging.getLogger("santacho").error("Interaction failed: %s", type(error).__name__)
+    original = getattr(error, "original", error)
+    logging.getLogger("santacho").error(
+        "Interaction failed: %s; command=%s; component=%s; code=%s",
+        type(original).__name__, getattr(getattr(interaction, "command", None), "name", None),
+        (interaction.data or {}).get("custom_id"), getattr(original, "code", None))
     text = "❌ No pude completar la acción. El staff puede revisar /diagnostico."
     try:
         if interaction.response.is_done():
@@ -1683,11 +1688,22 @@ class TryoutPanelView(ReliableView):
         custom_id="santacho:public:send_private_tryout"
     )
     async def open_tryout(self, interaction: discord.Interaction, button: discord.ui.Button):
-        if not interaction.guild or not isinstance(interaction.user, discord.Member):
+        if not interaction.guild or interaction.guild.id != GUILD_ID or not isinstance(interaction.user, discord.Member):
             await interaction.response.send_message("Este botón debe usarse dentro de Santacho FC.", ephemeral=True)
             return
         await interaction.response.defer(ephemeral=True, thinking=True)
-        ok = await send_private_tryout_dm(interaction.user)
+        async with operation_lock(("tryout_dm", interaction.user.id)):
+            now = time.monotonic()
+            key = (interaction.guild.id, interaction.user.id)
+            if now - _public_tryout_requests.get(key, -31) < 30:
+                await interaction.followup.send("📩 Ya te envié el formulario. Abre tu chat con Santacho FC; puedes volver a pedirlo en 30 segundos.", ephemeral=True)
+                return
+            ok = await send_private_tryout_dm(interaction.user)
+            if ok:
+                for old_key, sent_at in list(_public_tryout_requests.items()):
+                    if now - sent_at >= 30:
+                        _public_tryout_requests.pop(old_key, None)
+                _public_tryout_requests[key] = time.monotonic()
         if ok:
             await interaction.followup.send(
                 "✅ **Te envié la prueba por mensaje privado.**\n\n"
@@ -1701,6 +1717,15 @@ class TryoutPanelView(ReliableView):
                 "Activa **Mensajes directos de miembros del servidor** para Santacho FC y vuelve a intentarlo.",
                 ephemeral=True,
             )
+
+    @discord.ui.button(label="Guía del club", emoji="🦅", style=discord.ButtonStyle.secondary,
+                       custom_id="santacho:guide:club")
+    async def guide(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if not interaction.guild or interaction.guild.id != GUILD_ID:
+            await interaction.response.send_message("Abre la guía dentro de Santacho FC.", ephemeral=True)
+            return
+        await interaction.response.send_message(embed=club_guide_embed(interaction.guild, interaction.user),
+            view=club_guide_links(interaction.guild, interaction.user), ephemeral=True)
 
 
 class WelcomeView(ReliableView):
@@ -1779,6 +1804,7 @@ class DirectTryoutView(ReliableView):
 
 
 class AvailabilityView(ReliableView):
+    field_names = ["✅ 𝐃𝐈𝐒𝐏𝐎𝐍𝐈𝐁𝐋𝐄", "❌ 𝐍𝐎 𝐏𝐔𝐄𝐃𝐎", "❓ 𝐏𝐎𝐑 𝐂𝐎𝐍𝐅𝐈𝐑𝐌𝐀𝐑"]
     def __init__(self):
         super().__init__(timeout=None)
 
@@ -1807,7 +1833,7 @@ class AvailabilityView(ReliableView):
             if any(len("\n".join(values)) > 1024 for values in field_values):
                 await interaction.followup.send("El panel está lleno; pide al liderazgo abrir otro.", ephemeral=True)
                 return
-            names = ["✅ 𝐃𝐈𝐒𝐏𝐎𝐍𝐈𝐁𝐋𝐄", "❌ 𝐍𝐎 𝐏𝐔𝐄𝐃𝐎", "❓ 𝐏𝐎𝐑 𝐂𝐎𝐍𝐅𝐈𝐑𝐌𝐀𝐑"]
+            names = self.field_names
             for i in range(3):
                 embed.set_field_at(i, name=names[i], value="\n".join(field_values[i]) or "—", inline=False)
 
@@ -1824,6 +1850,25 @@ class AvailabilityView(ReliableView):
 
     @discord.ui.button(label="Por confirmar", emoji="❓", style=discord.ButtonStyle.secondary, custom_id="santacho:availability:maybe")
     async def maybe(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await self.update_status(interaction, 2)
+
+
+class MatchAttendanceView(AvailabilityView):
+    field_names = ["✅ VOY", "❌ NO PUEDO", "❓ POR CONFIRMAR"]
+
+    @discord.ui.button(label="Voy", emoji="✅", style=discord.ButtonStyle.success,
+                       custom_id="santacho:match:yes")
+    async def yes(self, interaction, button):
+        await self.update_status(interaction, 0)
+
+    @discord.ui.button(label="No puedo", emoji="❌", style=discord.ButtonStyle.danger,
+                       custom_id="santacho:match:no")
+    async def no(self, interaction, button):
+        await self.update_status(interaction, 1)
+
+    @discord.ui.button(label="Por confirmar", emoji="❓", style=discord.ButtonStyle.secondary,
+                       custom_id="santacho:match:maybe")
+    async def maybe(self, interaction, button):
         await self.update_status(interaction, 2)
 
 
@@ -2108,11 +2153,12 @@ async def ensure_welcome_panel(channel, embed, view):
         old_title = msg.embeds[0].title or ""
         old_footer = msg.embeds[0].footer.text or ""
 
-        if old_title == title or old_footer.startswith("SANTACHO_V"):
-            try:
-                await msg.delete()
-            except discord.HTTPException:
-                pass
+        if old_title == title:
+            if msg.attachments:
+                embed.set_image(url=msg.attachments[0].url)
+                return await msg.edit(embed=embed, view=view)
+            embed.set_image(url="attachment://santacho_club.jpg")
+            return await msg.edit(embed=embed, attachments=[build_welcome_image_file()], view=view)
 
     embed.set_image(url="attachment://santacho_club.jpg")
     if channel.guild.icon:
@@ -2130,13 +2176,7 @@ async def ensure_panel(channel, marker, embed, view):
         if msg.author != channel.guild.me or not msg.embeds:
             continue
         footer = msg.embeds[0].footer.text or ""
-        if footer.startswith("SANTACHO_V4_") or footer.startswith("SANTACHO_V5_"):
-            try:
-                await msg.delete()
-            except discord.HTTPException:
-                pass
-            continue
-        if msg.embeds[0].title == title:
+        if msg.embeds[0].title == title or footer == marker:
             await msg.edit(embed=embed, view=view)
             return msg
     return await channel.send(embed=embed, view=view)
@@ -2369,8 +2409,47 @@ async def refresh_control_center(guild):
     embed.add_field(name="📊 Estadísticas", value="`/sumarstats` • `/setstats` • `/jugador` • `/tabla` • `/premio`", inline=False)
     embed.add_field(name="🧠 Vestuario", value="`/ausencia` • `/sugerencia`", inline=False)
     embed.add_field(name="🌐 Redes", value="`/configurarredes`", inline=False)
-    embed.add_field(name="🤖 Sistema", value="`/diagnostico` • `/paneles` • `/organizar` • `/configurarbots`", inline=False)
+    embed.add_field(name="🤖 Sistema", value="`/ayuda` • `/diagnostico` • `/paneles` • `/organizar` • `/configurarbots`", inline=False)
     await upsert_clean_embed(channel, embed.title, embed)
+
+
+async def refresh_member_panels(guild):
+    """Actualiza paneles existentes sin cambiar canales, roles, permisos ni datos."""
+    try_channel = text_by_name(guild, CH_TRY)
+    if try_channel:
+        rules = text_by_name(guild, CH_RULES)
+        embed = discord.Embed(title="🧪 HACER PRUEBAS — SANTACHO FC", color=GOLD,
+            description="**Tu camino para vestir el escudo.**\n\n"
+                        f"**1.** Lee {rules.mention if rules else 'las reglas del club'}.\n"
+                        "**2.** Pulsa **HACER PRUEBA** y abre tu chat privado con Santacho FC.\n"
+                        "**3.** Completa tus datos y espera la revisión en tu ticket privado.\n"
+                        "**4.** El staff habilitará el resto del servidor al aceptarte en **PLANTILLA**.")
+        embed.add_field(name="Si no recibes el mensaje", value="Habilita los mensajes directos de este servidor y vuelve a pulsar. No publiques tus datos personales en este canal.", inline=False)
+        embed.set_footer(text="SANTACHO FC • El escudo está primero")
+        if guild.icon:
+            embed.set_thumbnail(url=guild.icon.url)
+        async for msg in try_channel.history(limit=100):
+            if msg.author == guild.me and msg.components:
+                await msg.edit(embed=embed, view=TryoutPanelView())
+                break
+        else:
+            await try_channel.send(embed=embed, view=TryoutPanelView())
+    # El resto son paneles informativos, sin cambios de acceso o estructura.
+    await refresh_control_center(guild)
+    channel = text_by_name(guild, CH_JOIN)
+    if channel:
+        embed = club_guide_embed(guild, guild.me)
+        # La guía pública contiene únicamente orientación para jugadores.
+        if len(embed.fields) > 1:
+            embed.remove_field(1)
+        title = "🦅 SANTACHO FC · GUÍA DEL CLUB"
+        async for msg in channel.history(limit=60):
+            if msg.author == guild.me and msg.embeds and msg.embeds[0].title in {
+                    title, "🎮 𝐂Ó𝐌𝐎 𝐄𝐍𝐓𝐑𝐀𝐑 𝐀 𝐒𝐀𝐍𝐓𝐀𝐂𝐇𝐎"}:
+                await msg.edit(embed=embed)
+                break
+        else:
+            await channel.send(embed=embed)
 
 
 # =========================================================
@@ -2743,6 +2822,9 @@ class SantachoBot(commands.Bot):
         self.guild_id = guild_id
         self.startup_started = False
         self.startup_complete = False
+        self.commands_synced = False
+        self.command_sync_lock = asyncio.Lock()
+        self.command_sync_task = None
 
     async def setup_hook(self):
         self.add_view(TryoutPanelView())
@@ -2751,10 +2833,80 @@ class SantachoBot(commands.Bot):
         self.add_view(WelcomeView())
         self.add_view(DirectTryoutView())
         self.add_view(AvailabilityView())
+        self.add_view(MatchAttendanceView())
 
         obj = discord.Object(id=self.guild_id)
         self.tree.copy_global_to(guild=obj)
-        await self.tree.sync(guild=obj)
+        # El registro no debe impedir la conexión si el bot fue expulsado.
+        self.command_sync_task = asyncio.create_task(self.sync_commands_when_ready())
+
+    async def sync_commands(self):
+        async with self.command_sync_lock:
+            if self.commands_synced:
+                return True
+            if not self.get_guild(self.guild_id):
+                return False
+            try:
+                synced = await self.tree.sync(guild=discord.Object(id=self.guild_id))
+            except discord.HTTPException as exc:
+                logging.getLogger("santacho").warning(
+                    "Command sync pending: guild=%s status=%s code=%s; bot remains online",
+                    self.guild_id, exc.status, exc.code)
+                return False
+            self.commands_synced = True
+            print(f"✅ {len(synced)} comandos registrados en Santacho FC.")
+            return True
+
+    async def sync_commands_when_ready(self):
+        await self.wait_until_ready()
+        while not self.is_closed():
+            if not self.commands_synced:
+                await self.sync_commands()
+            await asyncio.sleep(60)
+
+    async def close(self):
+        if self.command_sync_task:
+            self.command_sync_task.cancel()
+            try:
+                await self.command_sync_task
+            except asyncio.CancelledError:
+                pass
+        await super().close()
+
+
+def club_guide_links(guild, member):
+    view = discord.ui.View(timeout=None)
+    for label, name, emoji in (
+        ("Reglas", CH_RULES, "📜"), ("Hacer prueba", CH_TRY, "🧪"),
+        ("La cancha", CH_GENERAL, "💬"), ("Convocados", CH_CALLED, "⚽"),
+        ("Mi posición", CH_POSITIONS, "🎯")):
+        channel = text_by_name(guild, name)
+        if channel and isinstance(member, discord.Member) and channel.permissions_for(member).view_channel:
+            view.add_item(discord.ui.Button(label=label, emoji=emoji, url=channel.jump_url))
+    return view
+
+
+def club_guide_embed(guild, member):
+    embed = discord.Embed(title="🦅 SANTACHO FC · GUÍA DEL CLUB", color=GOLD,
+        description="**Una plantilla. Un escudo. Un objetivo.**\n\n"
+                    "**1. Conoce el club.** Lee las reglas y respeta a tus compañeros.\n"
+                    "**2. Pide tu prueba.** El botón HACER PRUEBA envía el formulario a tu chat privado.\n"
+                    "**3. Espera al staff.** Revisará tu ticket y habilitará tu acceso al aceptarte.\n"
+                    "**4. Compite en equipo.** Elige tus posiciones y confirma cada convocatoria.")
+    embed.add_field(name="Para jugadores", value="`/ayuda` · orientación\n`/jugador` · estadísticas\n`/ausencia` · avisar que no puedes asistir\n`/sugerencia` · proponer mejoras", inline=False)
+    if isinstance(member, discord.Member) and is_staff(member):
+        embed.add_field(name="Para el staff", value="`/diagnostico` · estado y permisos\n`/reenviarprueba` · reenviar formulario\n`/convocatoria` · partido y asistencia\n`/disponibilidad` · horarios\n`/fichar` · aceptar en plantilla\n`/sumarstats` · estadísticas oficiales", inline=False)
+    embed.set_footer(text="SANTACHO FC • El escudo está primero")
+    if guild.icon:
+        embed.set_thumbnail(url=guild.icon.url)
+    return embed
+
+
+@app_commands.guild_only()
+@app_commands.command(name="ayuda", description="Guía de Santacho FC, canales y comandos útiles.")
+async def ayuda(interaction: discord.Interaction):
+    await interaction.response.send_message(embed=club_guide_embed(interaction.guild, interaction.user),
+        view=club_guide_links(interaction.guild, interaction.user), ephemeral=True)
 
 
 @app_commands.guild_only()
@@ -2770,6 +2922,7 @@ async def disponibilidad(interaction: discord.Interaction, semana: str = "Esta s
         await interaction.response.send_message("No encontré el canal.", ephemeral=True)
         return
 
+    await interaction.response.defer(ephemeral=True, thinking=True)
     embed = discord.Embed(
         title="📋 𝐃𝐈𝐒𝐏𝐎𝐍𝐈𝐁𝐈𝐋𝐈𝐃𝐀𝐃 𝐒𝐄𝐌𝐀𝐍𝐀𝐋",
         description=f"**Semana:** {semana}\n\nPulsa un botón para registrar tu disponibilidad.",
@@ -2779,7 +2932,7 @@ async def disponibilidad(interaction: discord.Interaction, semana: str = "Esta s
     embed.add_field(name="❌ 𝐍𝐎 𝐏𝐔𝐄𝐃𝐎", value="—", inline=False)
     embed.add_field(name="❓ 𝐏𝐎𝐑 𝐂𝐎𝐍𝐅𝐈𝐑𝐌𝐀𝐑", value="—", inline=False)
     await channel.send(embed=embed, view=AvailabilityView())
-    await interaction.response.send_message(f"✅ Publicado en {channel.mention}.", ephemeral=True)
+    await interaction.followup.send(f"✅ Publicado en {channel.mention}.", ephemeral=True)
 
 
 @app_commands.guild_only()
@@ -2806,11 +2959,12 @@ async def convocatoria(interaction: discord.Interaction, rival: str, fecha: str,
         ),
         color=GOLD
     )
-    msg = await channel.send(embed=embed)
-    for e in ("✅", "❌", "❓"):
-        await msg.add_reaction(e)
+    await interaction.response.defer(ephemeral=True, thinking=True)
+    for name in MatchAttendanceView.field_names:
+        embed.add_field(name=name, value="—", inline=False)
+    await channel.send(embed=embed, view=MatchAttendanceView())
 
-    await interaction.response.send_message(f"✅ Publicado en {channel.mention}.", ephemeral=True)
+    await interaction.followup.send(f"✅ Convocatoria publicada en {channel.mention}. La asistencia se guarda con los botones.", ephemeral=True)
 
 
 @app_commands.guild_only()
@@ -2831,6 +2985,7 @@ async def resultado(
         await interaction.response.send_message("No encontré el canal.", ephemeral=True)
         return
 
+    await interaction.response.defer(ephemeral=True, thinking=True)
     status = "🏆 𝐕𝐈𝐂𝐓𝐎𝐑𝐈𝐀" if santacho > rival_goles else "🤝 𝐄𝐌𝐏𝐀𝐓𝐄" if santacho == rival_goles else "❌ 𝐃𝐄𝐑𝐑𝐎𝐓𝐀"
 
     embed = discord.Embed(
@@ -2839,7 +2994,7 @@ async def resultado(
         color=GOLD
     )
     await channel.send(embed=embed)
-    await interaction.response.send_message("✅ Resultado publicado.", ephemeral=True)
+    await interaction.followup.send("✅ Resultado publicado.", ephemeral=True)
 
 
 @app_commands.guild_only()
@@ -2972,6 +3127,7 @@ async def alineacion(interaction: discord.Interaction, rival: str, formacion: st
     if not channel:
         await interaction.response.send_message("No encontré el canal de alineaciones.", ephemeral=True)
         return
+    await interaction.response.defer(ephemeral=True, thinking=True)
     embed = discord.Embed(
         title=f"📋 𝐗𝐈 𝐈𝐍𝐈𝐂𝐈𝐀𝐋 — 🆚 {rival}",
         description=f"**Formación:** {formacion}\n\n{xi}",
@@ -2979,7 +3135,7 @@ async def alineacion(interaction: discord.Interaction, rival: str, formacion: st
     )
     embed.set_footer(text=f"Publicado por {interaction.user.display_name}")
     await channel.send(embed=embed)
-    await interaction.response.send_message(f"✅ Alineación publicada en {channel.mention}.", ephemeral=True)
+    await interaction.followup.send(f"✅ Alineación publicada en {channel.mention}.", ephemeral=True)
 
 
 
@@ -3187,12 +3343,13 @@ async def ausencia(interaction: discord.Interaction, fecha: str, motivo: str):
     if not channel:
         await interaction.response.send_message("No encontré el canal de ausencias.", ephemeral=True)
         return
+    await interaction.response.defer(ephemeral=True, thinking=True)
     embed = discord.Embed(title="⚠️ 𝐀𝐔𝐒𝐄𝐍𝐂𝐈𝐀 𝐑𝐄𝐆𝐈𝐒𝐓𝐑𝐀𝐃𝐀", color=0xE67E22)
     embed.add_field(name="Jugador", value=interaction.user.mention, inline=True)
     embed.add_field(name="Fecha / periodo", value=fecha, inline=True)
     embed.add_field(name="Motivo", value=motivo, inline=False)
     await channel.send(embed=embed)
-    await interaction.response.send_message("✅ Ausencia registrada.", ephemeral=True)
+    await interaction.followup.send("✅ Ausencia registrada.", ephemeral=True)
 
 
 @app_commands.guild_only()
@@ -3202,12 +3359,13 @@ async def sugerencia(interaction: discord.Interaction, propuesta: str):
     if not channel:
         await interaction.response.send_message("No encontré el canal de sugerencias.", ephemeral=True)
         return
+    await interaction.response.defer(ephemeral=True, thinking=True)
     embed = discord.Embed(title="💡 𝐍𝐔𝐄𝐕𝐀 𝐒𝐔𝐆𝐄𝐑𝐄𝐍𝐂𝐈𝐀", description=propuesta, color=GOLD)
     embed.set_footer(text=f"Propuesta por {interaction.user.display_name}")
     msg = await channel.send(embed=embed)
     await msg.add_reaction("👍")
     await msg.add_reaction("👎")
-    await interaction.response.send_message("✅ Sugerencia publicada.", ephemeral=True)
+    await interaction.followup.send("✅ Sugerencia publicada.", ephemeral=True)
 
 
 @app_commands.guild_only()
@@ -3220,13 +3378,14 @@ async def premio(interaction: discord.Interaction, jugador: discord.Member, prem
     if not channel:
         await interaction.response.send_message("No encontré el canal de logros.", ephemeral=True)
         return
+    await interaction.response.defer(ephemeral=True, thinking=True)
     embed = discord.Embed(title="🎖️ 𝐑𝐄𝐂𝐎𝐍𝐎𝐂𝐈𝐌𝐈𝐄𝐍𝐓𝐎 𝐎𝐅𝐈𝐂𝐈𝐀𝐋", color=GOLD)
     embed.add_field(name="Jugador", value=jugador.mention, inline=True)
     embed.add_field(name="Premio", value=premio, inline=True)
     if descripcion:
         embed.add_field(name="Detalle", value=descripcion, inline=False)
     await channel.send(embed=embed)
-    await interaction.response.send_message("✅ Premio publicado.", ephemeral=True)
+    await interaction.followup.send("✅ Premio publicado.", ephemeral=True)
 
 
 @app_commands.guild_only()
@@ -3235,6 +3394,7 @@ async def fichar(interaction: discord.Interaction, jugador: discord.Member):
     if not isinstance(interaction.user, discord.Member) or not is_staff(interaction.user):
         await interaction.response.send_message("⛔ Solo staff.", ephemeral=True)
         return
+    await interaction.response.defer(ephemeral=True, thinking=True)
     roster = role_by_name(interaction.guild, ROLE_ROSTER)
     trial = role_by_name(interaction.guild, ROLE_TRIAL)
     community = role_by_name(interaction.guild, ROLE_COMMUNITY)
@@ -3248,7 +3408,7 @@ async def fichar(interaction: discord.Interaction, jugador: discord.Member):
     if not was_accepted:
         await send_official_welcome(jugador, approved_by=interaction.user)
     await refresh_roster_panel(interaction.guild)
-    await interaction.response.send_message(f"✅ {jugador.mention} ya forma parte de la plantilla.")
+    await interaction.followup.send(f"✅ {jugador.mention} ya forma parte de la plantilla.")
 
 
 @app_commands.guild_only()
@@ -3257,6 +3417,7 @@ async def titular(interaction: discord.Interaction, jugador: discord.Member, act
     if not isinstance(interaction.user, discord.Member) or not is_staff(interaction.user):
         await interaction.response.send_message("⛔ Solo staff.", ephemeral=True)
         return
+    await interaction.response.defer(ephemeral=True, thinking=True)
     starter = role_by_name(interaction.guild, ROLE_STARTER)
     roster = role_by_name(interaction.guild, ROLE_ROSTER)
     community = role_by_name(interaction.guild, ROLE_COMMUNITY)
@@ -3274,7 +3435,7 @@ async def titular(interaction: discord.Interaction, jugador: discord.Member, act
         if starter and starter in jugador.roles:
             await jugador.remove_roles(starter, reason="Santacho FC: suplencia")
     await refresh_roster_panel(interaction.guild)
-    await interaction.response.send_message("✅ Estado de titular actualizado.", ephemeral=True)
+    await interaction.followup.send("✅ Estado de titular actualizado.", ephemeral=True)
 
 
 @app_commands.guild_only()
@@ -3283,12 +3444,13 @@ async def baja(interaction: discord.Interaction, jugador: discord.Member, motivo
     if not isinstance(interaction.user, discord.Member) or not is_staff(interaction.user):
         await interaction.response.send_message("⛔ Solo staff.", ephemeral=True)
         return
+    await interaction.response.defer(ephemeral=True, thinking=True)
     roles = [role_by_name(interaction.guild, n) for n in (ROLE_STARTER, ROLE_ROSTER, ROLE_TRIAL, ROLE_COMMUNITY)]
     roles = [r for r in roles if r and r in jugador.roles]
     if roles:
         await jugador.remove_roles(*roles, reason=motivo)
     await refresh_roster_panel(interaction.guild)
-    await interaction.response.send_message(f"✅ {jugador.mention} fue retirado de la plantilla.", ephemeral=True)
+    await interaction.followup.send(f"✅ {jugador.mention} fue retirado de la plantilla.", ephemeral=True)
 
 
 
@@ -3431,10 +3593,12 @@ async def diagnostico(interaction: discord.Interaction):
 def audit_guild(guild):
     report = [f"Conexión: activa · {round(bot.latency * 1000)} ms",
               f"Inicio completado: {'sí' if bot.startup_complete else 'no'}"]
+    report.append(f"Comandos registrados: {'sí' if bot.commands_synced else 'pendientes; reintento automático'}")
+    report.append(f"Botones persistentes: {len(bot.persistent_views)} paneles")
     missing = [name for name in ("manage_roles", "manage_channels", "view_channel", "send_messages", "read_message_history")
                if not getattr(guild.me.guild_permissions, name)]
     report.append("Permisos faltantes del bot: " + (", ".join(missing) if missing else "ninguno"))
-    blocked = [name for name in (ROLE_TRIAL, ROLE_ROSTER, ROLE_COMMUNITY)
+    blocked = [name for name in (ROLE_TRIAL, ROLE_ROSTER, ROLE_COMMUNITY, ROLE_STARTER, *POSITION_ROLES.values())
                if not role_by_name(guild, name) or not role_by_name(guild, name).is_assignable()]
     report.append("Roles por revisar: " + (", ".join(blocked) if blocked else "ninguno"))
     visible = [ch for ch in guild.channels if not isinstance(ch, discord.CategoryChannel)
@@ -3472,6 +3636,7 @@ def get_config():
 TOKEN, GUILD_ID = get_config()
 bot = SantachoBot(GUILD_ID)
 
+bot.tree.add_command(ayuda)
 bot.tree.add_command(diagnostico)
 bot.tree.add_command(disponibilidad)
 bot.tree.add_command(convocatoria)
@@ -3509,25 +3674,42 @@ async def on_member_join(member: discord.Member):
 
 
 @bot.event
+async def on_guild_join(guild: discord.Guild):
+    if guild.id == GUILD_ID:
+        bot.commands_synced = False
+        bot.startup_started = False
+        bot.startup_complete = False
+        await on_ready()
+
+
+@bot.event
+async def on_guild_remove(guild: discord.Guild):
+    if guild.id == GUILD_ID:
+        bot.commands_synced = False
+        bot.startup_started = False
+        bot.startup_complete = False
+        logging.getLogger("santacho").warning("Santacho FC removed from guild; awaiting reinvitation")
+
+
+@bot.event
 async def on_ready():
     if bot.startup_started:
         return
-    bot.startup_started = True
     print("\n" + "=" * 62)
     print(f"🟡⚫ SANTACHO FC RAILWAY conectado como {bot.user}")
     print("=" * 62)
 
     guild = bot.get_guild(GUILD_ID)
     if not guild:
-        print("❌ No encontré el servidor.")
+        print("⚠️ No encontré el servidor; el bot sigue conectado y espera que lo vuelvan a invitar.")
         return
+
+    bot.startup_started = True
+    await bot.sync_commands()
 
     print(f"Servidor: {guild.name}")
 
     try:
-        if not guild.me.guild_permissions.administrator:
-            print("⚠️ Recomendación: dale Administrador al bot.")
-
         if os.getenv("SANTACHO_FULL_SETUP", "0") == "1":
             await migrate_names(guild)
             await ensure_roles(guild)
@@ -3538,26 +3720,17 @@ async def on_ready():
             await ensure_music_panel(guild)
         else:
             print("✅ Arranque rápido: conserva canales, roles y mensajes existentes.")
-            ch = text_by_name(guild, CH_TRY)
-            if ch:
-                embed = discord.Embed(title="🧪 HACER PRUEBAS — SANTACHO FC", color=GOLD,
-                    description="**1.** Lee las reglas.\n**2.** Pulsa el botón para recibir el formulario por DM.\n**3.** Completa tus datos y espera la revisión en tu ticket privado.\n\nSi no recibes el DM, habilita los mensajes privados de este servidor y vuelve a pulsar. El staff habilita el acceso al aceptarte en PLANTILLA.")
-                async for msg in ch.history(limit=60):
-                    if msg.author == guild.me and msg.components:
-                        await msg.edit(embed=embed, view=TryoutPanelView())
-                        break
-                else:
-                    await ch.send(embed=embed, view=TryoutPanelView())
-            await refresh_control_center(guild)
+            await refresh_member_panels(guild)
         bot.startup_complete = True
         for line in audit_guild(guild):
             print(line)
 
         print("\n[6/6] TERMINADO")
-        print("✅ Santacho FC V8.4 listo: controles persistentes, archivo de tickets y arranque rápido.")
+        print("✅ Santacho FC V8.5 listo: guía del club, asistencia interactiva y recuperación automática.")
         print("✅ Comandos: /modoacceso /reenviarprueba /testbienvenida /disenarsantacho /disponibilidad /convocatoria /alineacion /resultado /jugador /sumarstats /setstats /plantilla /tabla /premio /ausencia /sugerencia /fichar /titular /baja /configurarredes /configurarmusica /paneles /organizar /configurarbots")
 
     except Exception as exc:
+        bot.startup_started = False
         print(f"\n❌ ERROR: {type(exc).__name__}: {exc}")
         logging.getLogger("santacho").error("Startup incomplete; use /diagnostico")
 
