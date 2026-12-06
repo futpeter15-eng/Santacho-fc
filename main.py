@@ -1455,7 +1455,7 @@ async def ensure_clubhouse_panels(guild):
         )
         embed.add_field(
             name="1️⃣ Haz tu prueba",
-            value=f"Ve a {try_ch.mention if try_ch else 'pruebas'} y pulsa **HACER PRUEBA AHORA**.",
+            value=f"Ve a {try_ch.mention if try_ch else 'pruebas'} y pulsa **HACER PRUEBA**.",
             inline=False,
         )
         embed.add_field(
@@ -1511,7 +1511,6 @@ async def apply_v6_layout(guild):
 
 
 _operation_locks = {}
-_public_tryout_requests = {}
 
 
 @asynccontextmanager
@@ -1560,15 +1559,15 @@ class TryoutModal(discord.ui.Modal, title="Prueba — Santacho FC"):
     )
 
     async def on_submit(self, interaction: discord.Interaction):
-        # Seguridad: solo aceptamos formularios iniciados desde el DM privado del bot.
-        if interaction.guild is not None:
+        # La interacción identifica al solicitante tanto en el panel del club como en DM.
+        if interaction.guild_id not in (None, GUILD_ID):
             await interaction.response.send_message(
-                "🔒 Por seguridad, las pruebas solo se completan desde el mensaje privado que Santacho FC te envía al entrar.",
+                "Abre la prueba desde el panel de Santacho FC o desde el mensaje privado del bot.",
                 ephemeral=True,
             )
             return
 
-        await interaction.response.defer(thinking=True)
+        await interaction.response.defer(thinking=True, ephemeral=True)
         async with operation_lock(("tryout", interaction.user.id)):
             guild = bot.get_guild(GUILD_ID)
             if not guild:
@@ -1641,7 +1640,7 @@ class TryoutModal(discord.ui.Modal, title="Prueba — Santacho FC"):
                 category=cat,
                 topic=f"Santacho FC tryout | {marker}",
                 overwrites=ow,
-                reason="Santacho FC: solicitud privada verificada por DM",
+                reason="Santacho FC: solicitud privada de prueba",
             )
 
             embed = discord.Embed(
@@ -1649,7 +1648,7 @@ class TryoutModal(discord.ui.Modal, title="Prueba — Santacho FC"):
                 description=(
                     f"**Jugador verificado:** {member.mention}\n"
                     f"**Discord ID:** `{member.id}`\n\n"
-                    "🔒 Solicitud enviada desde el DM privado del propio jugador."
+                    "🔒 Solicitud vinculada a la cuenta de Discord del jugador."
                 ),
                 color=GOLD,
             )
@@ -1691,32 +1690,7 @@ class TryoutPanelView(ReliableView):
         if not interaction.guild or interaction.guild.id != GUILD_ID or not isinstance(interaction.user, discord.Member):
             await interaction.response.send_message("Este botón debe usarse dentro de Santacho FC.", ephemeral=True)
             return
-        await interaction.response.defer(ephemeral=True, thinking=True)
-        async with operation_lock(("tryout_dm", interaction.user.id)):
-            now = time.monotonic()
-            key = (interaction.guild.id, interaction.user.id)
-            if now - _public_tryout_requests.get(key, -31) < 30:
-                await interaction.followup.send("📩 Ya te envié el formulario. Abre tu chat con Santacho FC; puedes volver a pedirlo en 30 segundos.", ephemeral=True)
-                return
-            ok = await send_private_tryout_dm(interaction.user)
-            if ok:
-                for old_key, sent_at in list(_public_tryout_requests.items()):
-                    if now - sent_at >= 30:
-                        _public_tryout_requests.pop(old_key, None)
-                _public_tryout_requests[key] = time.monotonic()
-        if ok:
-            await interaction.followup.send(
-                "✅ **Te envié la prueba por mensaje privado.**\n\n"
-                "Abre tu chat con **Santacho FC** y pulsa **🧪 HACER PRUEBA AHORA**.\n"
-                "El formulario queda vinculado únicamente a tu cuenta de Discord.",
-                ephemeral=True,
-            )
-        else:
-            await interaction.followup.send(
-                "❌ No pude enviarte el mensaje privado.\n\n"
-                "Activa **Mensajes directos de miembros del servidor** para Santacho FC y vuelve a intentarlo.",
-                ephemeral=True,
-            )
+        await interaction.response.send_modal(TryoutModal())
 
     @discord.ui.button(label="Guía del club", emoji="🦅", style=discord.ButtonStyle.secondary,
                        custom_id="santacho:guide:club")
@@ -2257,10 +2231,8 @@ async def ensure_panels(guild):
         embed = discord.Embed(
             title="🧪 𝐇𝐀𝐂𝐄𝐑 𝐏𝐑𝐔𝐄𝐁𝐀𝐒 — 𝐒𝐀𝐍𝐓𝐀𝐂𝐇𝐎 𝐅𝐂",
             description=(
-                "¿No viste el mensaje privado que te enviamos al entrar?\n\n"
-                "Pulsa **🧪 HACER PRUEBA** y el bot te enviará nuevamente tu acceso seguro **por DM**.\n\n"
-                "🔒 **El formulario nunca se llena en este canal.** "
-                "Se abre únicamente desde tu chat privado con Santacho FC y queda vinculado a tu Discord ID."
+                "Pulsa **HACER PRUEBA** y completa el formulario. Solo tú ves la ventana.\n\n"
+                "Al enviarlo, recibirás el enlace a tu canal privado con el staff."
             ),
             color=GOLD,
         )
@@ -2270,8 +2242,8 @@ async def ensure_panels(guild):
             inline=False,
         )
         embed.add_field(
-            name="⚠️ Si no recibes el DM",
-            value="Activa **Mensajes directos de miembros del servidor** para Santacho FC y vuelve a pulsar el botón.",
+            name="¿Ya tienes una solicitud?",
+            value="Si ya la enviaste, revisa tu canal privado de prueba antes de volver a solicitarla.",
             inline=False,
         )
         await ensure_panel(try_ch, "SANTACHO_V83_TRYOUT_ROUTE", embed, TryoutPanelView())
@@ -2421,18 +2393,25 @@ async def refresh_member_panels(guild):
         embed = discord.Embed(title="🧪 HACER PRUEBAS — SANTACHO FC", color=GOLD,
             description="**Tu camino para vestir el escudo.**\n\n"
                         f"**1.** Lee {rules.mention if rules else 'las reglas del club'}.\n"
-                        "**2.** Pulsa **HACER PRUEBA** y abre tu chat privado con Santacho FC.\n"
+                        "**2.** Pulsa **HACER PRUEBA** para abrir el formulario.\n"
                         "**3.** Completa tus datos y espera la revisión en tu ticket privado.\n"
                         "**4.** El staff habilitará el resto del servidor al aceptarte en **PLANTILLA**.")
-        embed.add_field(name="Si no recibes el mensaje", value="Habilita los mensajes directos de este servidor y vuelve a pulsar. No publiques tus datos personales en este canal.", inline=False)
+        embed.add_field(name="Privacidad", value="Escribe tus respuestas en el formulario. El staff las revisará en tu canal privado.", inline=False)
         embed.set_footer(text="SANTACHO FC • El escudo está primero")
         if guild.icon:
             embed.set_thumbnail(url=guild.icon.url)
+        found_panel = False
         async for msg in try_channel.history(limit=100):
-            if msg.author == guild.me and msg.components:
+            if msg.author != guild.me or not msg.embeds:
+                continue
+            title = msg.embeds[0].title or ""
+            if title in {embed.title, "🧪 𝐏𝐑𝐔𝐄𝐁𝐀𝐒 — 𝐒𝐀𝐍𝐓𝐀𝐂𝐇𝐎 𝐅𝐂", "🧪 𝐇𝐀𝐂𝐄𝐑 𝐏𝐑𝐔𝐄𝐁𝐀𝐒 — 𝐒𝐀𝐍𝐓𝐀𝐂𝐇𝐎 𝐅𝐂"} or any(
+                getattr(component, "custom_id", None) == "santacho:public:send_private_tryout"
+                for row in msg.components for component in getattr(row, "children", ())
+            ):
                 await msg.edit(embed=embed, view=TryoutPanelView())
-                break
-        else:
+                found_panel = True
+        if not found_panel:
             await try_channel.send(embed=embed, view=TryoutPanelView())
     # El resto son paneles informativos, sin cambios de acceso o estructura.
     await refresh_control_center(guild)
@@ -2890,7 +2869,7 @@ def club_guide_embed(guild, member):
     embed = discord.Embed(title="🦅 SANTACHO FC · GUÍA DEL CLUB", color=GOLD,
         description="**Una plantilla. Un escudo. Un objetivo.**\n\n"
                     "**1. Conoce el club.** Lee las reglas y respeta a tus compañeros.\n"
-                    "**2. Pide tu prueba.** El botón HACER PRUEBA envía el formulario a tu chat privado.\n"
+                    "**2. Pide tu prueba.** Pulsa HACER PRUEBA y completa el formulario que aparece en Discord.\n"
                     "**3. Espera al staff.** Revisará tu ticket y habilitará tu acceso al aceptarte.\n"
                     "**4. Compite en equipo.** Elige tus posiciones y confirma cada convocatoria.")
     embed.add_field(name="Para jugadores", value="`/ayuda` · orientación\n`/jugador` · estadísticas\n`/ausencia` · avisar que no puedes asistir\n`/sugerencia` · proponer mejoras", inline=False)
@@ -3669,7 +3648,7 @@ async def on_member_join(member: discord.Member):
     if member.guild.id != GUILD_ID:
         return
     # No publica nada en #bienvenida al entrar.
-    # La prueba comienza únicamente por DM.
+    # El DM complementa el panel de pruebas del servidor.
     await send_private_tryout_dm(member)
 
 
